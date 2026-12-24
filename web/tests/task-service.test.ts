@@ -5,10 +5,12 @@ vi.mock("server-only", () => ({}));
 import { ApiError } from "@/lib/utils/api-error";
 import {
   createTask,
+  createVoiceTask,
   deleteTask,
   getTask,
   listTasks,
   parseCreateTaskInput,
+  parseCreateVoiceTaskInput,
   parsePaginationParams,
   parseStatusFilter,
   parseUpdateTaskInput,
@@ -378,5 +380,127 @@ describe("task service with Prisma-shaped fake db", () => {
     expect(await deleteTask("org_a", "nope", db)).toBe(false);
     expect(task.findFirst).not.toHaveBeenCalled();
     expect(task.deleteMany).not.toHaveBeenCalled();
+  });
+});
+
+describe("parseCreateVoiceTaskInput / createVoiceTask", () => {
+  it("stamps voice provenance, stores trimmed transcript, and uses session identity", async () => {
+    const { db, task } = createFakeDb();
+    const due = new Date("2026-12-25T04:30:00.000Z");
+    const dto = await createVoiceTask(
+      "org_session",
+      "user_session",
+      {
+        title: "  Complete database assignment  ",
+        description: "  Chapter 5  ",
+        dueDate: due,
+        priority: "high",
+      },
+      "  Mujhe kal database assignment complete karna hai  ",
+      db,
+    );
+
+    expect(dto).toMatchObject({
+      organizationId: "org_session",
+      createdBy: "user_session",
+      title: "Complete database assignment",
+      description: "Chapter 5",
+      status: "pending",
+      priority: "high",
+      dueDate: "2026-12-25T04:30:00.000Z",
+      source: "voice",
+      sourceTranscript: "Mujhe kal database assignment complete karna hai",
+    });
+    expect(task.create).toHaveBeenCalledWith({
+      data: expect.objectContaining({
+        organizationId: "org_session",
+        createdBy: "user_session",
+        source: "voice",
+        sourceTranscript: "Mujhe kal database assignment complete karna hai",
+      }),
+    });
+  });
+
+  it("normalizes null or omitted description to empty string and defaults priority", () => {
+    const input = parseCreateVoiceTaskInput(
+      { title: "Call mentor", description: null, dueDate: null },
+      "Call mentor",
+    );
+    expect(input).toEqual({
+      title: "Call mentor",
+      description: "",
+      status: "pending",
+      priority: "medium",
+      dueDate: null,
+      source: "voice",
+      sourceTranscript: "Call mentor",
+    });
+  });
+
+  it("rejects invalid title, description, priority, dueDate, and transcript", () => {
+    expectApiError(
+      () => parseCreateVoiceTaskInput({ title: "  " }, "t"),
+      400,
+      "invalid_input",
+    );
+    expectApiError(
+      () => parseCreateVoiceTaskInput({ title: "x".repeat(201) }, "t"),
+      400,
+      "invalid_input",
+    );
+    expectApiError(
+      () => parseCreateVoiceTaskInput({ title: "ok", description: "x".repeat(2001) }, "t"),
+      400,
+      "invalid_input",
+    );
+    expectApiError(
+      () => parseCreateVoiceTaskInput({ title: "ok", description: 123 }, "t"),
+      400,
+      "invalid_input",
+    );
+    expectApiError(
+      () => parseCreateVoiceTaskInput({ title: "ok", priority: "urgent" }, "t"),
+      400,
+      "invalid_input",
+    );
+    expectApiError(
+      () => parseCreateVoiceTaskInput({ title: "ok", dueDate: "2026-12-25" }, "t"),
+      400,
+      "invalid_input",
+    );
+    expectApiError(
+      () => parseCreateVoiceTaskInput({ title: "ok", dueDate: new Date("invalid") }, "t"),
+      400,
+      "invalid_input",
+    );
+    expectApiError(
+      () => parseCreateVoiceTaskInput({ title: "ok" }, "   "),
+      400,
+      "invalid_input",
+    );
+    expectApiError(
+      () => parseCreateVoiceTaskInput({ title: "ok" }, "x".repeat(5001)),
+      400,
+      "invalid_input",
+    );
+  });
+
+  it("rejects spoofed identity, provenance, id, or status fields before touching db", async () => {
+    const { db, task } = createFakeDb();
+    for (const extra of [
+      { source: "manual" },
+      { sourceTranscript: "forged" },
+      { organizationId: "org_evil" },
+      { createdBy: "user_evil" },
+      { status: "completed" },
+      { id: cuid(1) },
+    ]) {
+      await expectAsyncApiError(
+        createVoiceTask("org_a", "user_a", { title: "ok", ...extra }, "ok", db),
+        400,
+        "invalid_input",
+      );
+    }
+    expect(task.create).not.toHaveBeenCalled();
   });
 });

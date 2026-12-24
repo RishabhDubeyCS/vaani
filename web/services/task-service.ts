@@ -25,6 +25,7 @@ import {
 
 const TITLE_MAX_LENGTH = 200;
 const DESCRIPTION_MAX_LENGTH = 2000;
+const SOURCE_TRANSCRIPT_MAX_LENGTH = 5000;
 
 export const DEFAULT_PAGE_LIMIT = 100;
 export const MAX_PAGE_LIMIT = 200;
@@ -32,6 +33,7 @@ const MAX_PAGE_OFFSET = 10_000;
 
 export interface ListTasksOptions {
   status?: TaskStatus;
+  dueDateRange?: { gte: Date; lt: Date };
   limit: number;
   offset: number;
 }
@@ -290,8 +292,18 @@ export async function listTasks(
     where: {
       organizationId,
       ...(options.status ? { status: options.status } : {}),
+      ...(options.dueDateRange
+        ? {
+            dueDate: {
+              gte: options.dueDateRange.gte,
+              lt: options.dueDateRange.lt,
+            },
+          }
+        : {}),
     },
-    orderBy: { createdAt: "desc" },
+    // Deterministic tie-breaker ensures offset pagination never skips or
+    // duplicates rows sharing the same createdAt timestamp.
+    orderBy: [{ createdAt: "desc" }, { id: "desc" }],
     skip: options.offset,
     take: options.limit,
   });
@@ -306,6 +318,88 @@ export async function createTask(
   db: TaskDb = getDb(),
 ): Promise<TaskDTO> {
   const input = parseCreateTaskInput(body);
+
+  const doc = await db.task.create({
+    data: {
+      organizationId,
+      createdBy,
+      ...input,
+    },
+  });
+
+  return toTaskDTO(doc);
+}
+
+const VOICE_TASK_KEYS: ReadonlySet<string> = new Set([
+  "title",
+  "description",
+  "dueDate",
+  "priority",
+]);
+
+/**
+ * Trusted voice task creation. `organizationId`, `createdBy` and
+ * `sourceTranscript` come exclusively from the server-side verified context;
+ * `source` is always stamped `"voice"`. Client-supplied identity or provenance
+ * fields are rejected, never ignored, so spoofing cannot slip through.
+ */
+export function parseCreateVoiceTaskInput(
+  body: Record<string, unknown>,
+  sourceTranscript: string,
+): CreateTaskInput {
+  for (const key of Object.keys(body)) {
+    if (!VOICE_TASK_KEYS.has(key)) {
+      throw badRequest(`"${key}" is not an allowed voice task field.`);
+    }
+  }
+
+  const title = parseOptionalString(body, "title", TITLE_MAX_LENGTH);
+  if (!title) {
+    throw badRequest('"title" is required.');
+  }
+
+  if (typeof sourceTranscript !== "string") {
+    throw badRequest("A valid source transcript is required.");
+  }
+
+  const transcript = sourceTranscript.trim();
+  if (transcript.length === 0 || transcript.length > SOURCE_TRANSCRIPT_MAX_LENGTH) {
+    throw badRequest("A valid source transcript is required.");
+  }
+
+  const dueDate = body.dueDate;
+  if (
+    dueDate !== undefined &&
+    dueDate !== null &&
+    (!(dueDate instanceof Date) || Number.isNaN(dueDate.getTime()))
+  ) {
+    throw badRequest('"dueDate" must be a valid Date or null.');
+  }
+
+  const normalizedBody =
+    body.description === null ? { ...body, description: "" } : body;
+
+  return {
+    title,
+    description:
+      parseOptionalString(normalizedBody, "description", DESCRIPTION_MAX_LENGTH) ?? "",
+    status: "pending",
+    priority:
+      parseEnum(body.priority, "priority", TASK_PRIORITIES) ?? "medium",
+    dueDate: (dueDate as Date | null | undefined) ?? null,
+    source: "voice",
+    sourceTranscript: transcript,
+  };
+}
+
+export async function createVoiceTask(
+  organizationId: string,
+  createdBy: string,
+  body: Record<string, unknown>,
+  sourceTranscript: string,
+  db: TaskDb = getDb(),
+): Promise<TaskDTO> {
+  const input = parseCreateVoiceTaskInput(body, sourceTranscript);
 
   const doc = await db.task.create({
     data: {

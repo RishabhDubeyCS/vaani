@@ -17,3 +17,27 @@
 export const SARVAM_CHAT_MODEL = "sarvam-105b-conversations" as const;
 
 export const SARVAM_CHAT_MAX_TOKENS = 512;
+
+/**
+ * Speech-to-text configuration (verified against the installed
+ * `sarvamai@1.1.25` SDK types and current Sarvam documentation):
+ * - `saaras:v4` is the current default/recommended model (22 Indic
+ *   languages + English, all five output modes); `saaras:v3` is legacy and
+ *   formats codemix numbers differently.
+ * - `codemix` is Sarvam's mode for code-mixed speech (English words in Latin
+ *   script, Indic words in native script) — the shape of Vaani's Hinglish
+ *   input.
+ * - `unknown` enables automatic language detection (the user may speak
+ *   Hindi, English or Hinglish per utterance); the response then carries
+ *   the detected `language_code` and a `language_probability`. If a future
+ *   UI lets users pick a language, pass that code instead for accuracy.
+ * - REST transcription accepts at most ~30s of audio per request, so the
+ *   request timeout allows processing headroom beyond the audio length.
+ */
+export const SARVAM_STT_MODEL = "saaras:v4" as const;
+
+export const SARVAM_STT_MODE = "codemix" as const;
+
+export const SARVAM_STT_LANGUAGE_CODE = "unknown" as const;
+
+export const SARVAM_STT_TIMEOUT_SECONDS = 60;
