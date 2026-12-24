@@ -1,0 +1,55 @@
+// Vaani — initial PostgreSQL schema (Neon) via Prisma ORM 7.
+// Preserves the Stage 1 MongoDB Task contract (see types/task.ts):
+// same fields, enums and defaults; organizationId/createdBy are Clerk IDs
+// (strings) owned by the server-side session, never client input.
+
+generator client {
+  provider = "prisma-client"
+  output   = "../generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+enum TaskStatus {
+  pending
+  in_progress
+  completed
+}
+
+enum TaskPriority {
+  low
+  medium
+  high
+}
+
+enum TaskSource {
+  manual
+  voice
+}
+
+model Task {
+  id              String       @id @default(cuid())
+  organizationId  String
+  createdBy       String
+  title           String       @db.VarChar(200)
+  description     String       @default("") @db.VarChar(2000)
+  status          TaskStatus   @default(pending)
+  priority        TaskPriority @default(medium)
+  dueDate         DateTime?    @db.Timestamptz(3)
+  source          TaskSource   @default(manual)
+  sourceTranscript String?     @db.VarChar(5000)
+  createdAt       DateTime     @default(now()) @db.Timestamptz(3)
+  // @updatedAt is maintained by Prisma Client on every update through the
+  // ORM — it has NO database default (see migration.sql), so any direct-SQL
+  // UPDATE must supply `updatedAt` explicitly (e.g. now()).
+  updatedAt       DateTime     @updatedAt @db.Timestamptz(3)
+
+  // Supports organization-scoped listing/filtering and newest-first sorting.
+  // (The old standalone organizationId/status and org+createdBy Mongo indexes
+  // were redundant/unused and are intentionally not carried over.)
+  @@index([organizationId, status, dueDate])
+  @@index([organizationId, createdAt(sort: Desc)])
+  @@map("tasks")
+}

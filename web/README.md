@@ -1,36 +1,220 @@
-This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-app`](https://nextjs.org/docs/app/api-reference/cli/create-next-app).
+# Vaani web app
 
-## Getting Started
+Next.js 16.5.3 (App Router) · React 19 · TypeScript (strict) · Tailwind CSS 4 ·
+Clerk Organizations · Neon PostgreSQL + Prisma ORM 7 · Sarvam AI SDK
 
-First, run the development server:
+## Architecture
 
-```bash
-npm run dev
-# or
-yarn dev
-# or
-pnpm dev
-# or
-bun dev
+```
+Browser ──► Server pages (landing, sign-in/up, dashboard)
+              │  ClerkProvider + Clerk widgets (auth, org switching)
+              ▼
+        Client `TaskManager` ──fetch──► Route handlers app/api/tasks/**
+                                            │ requireOrgContext() (Clerk session)
+                                            ▼
+                                    services/task-service.ts (validation + queries)
+                                            │ getDb() (lib/db/client.ts, PrismaPg pool)
+                                            ▼
+                                    Neon PostgreSQL (pooled DATABASE_URL)
+
+proxy.ts (Clerk middleware) ── early signed-out UX gate only; real enforcement
+                               is per-resource (dashboard auth() + requireOrgContext)
+Sarvam: lib/sarvam/client.ts is used only by the dev-only GET /api/test smoke
+        route and the manual scripts/sarvam-test.ts script (no voice pipeline yet)
 ```
 
-Open [http://localhost:3000](http://localhost:3000) with your browser to see the result.
+- **Tenant isolation:** `organizationId`/`createdBy` always come from the
+  verified Clerk session server-side; every task query filters by
+  `organizationId`, and other organizations' IDs return the same `404` as
+  missing ones. All org members share the workspace's tasks.
+- **Layering:** routes stay thin (auth context → parse body → service →
+  envelope); validation/business rules live in `services/task-service.ts`;
+  no database access from components.
+- **Errors:** `{ data }` on success, `{ error: { code, message } }` on failure
+  (`lib/utils/api-error.ts`). Non-`ApiError` failures collapse to a generic
+  `500` — internals/secrets never reach clients. Request bodies are read via
+  a bounded stream (32 KB cap enforced mid-read, not just by header).
 
-You can start editing the page by modifying `app/page.tsx`. The page auto-updates as you edit the file.
+## Environment variables
 
-This project uses [`next/font`](https://nextjs.org/docs/app/building-your-application/optimizing/fonts) to automatically optimize and load [Geist](https://vercel.com/font), a new font family for Vercel.
+Copy `.env.example` to `.env.local` and fill in real values. Never commit
+`.env.local`.
 
-## Learn More
+| Variable | Where from | Used by |
+|---|---|---|
+| `DATABASE_URL` | Neon Console → Connect → **pooled** connection string | Running app (Prisma + `pg` adapter) |
+| `DIRECT_URL` | Neon Console → Connect → **direct** connection string | Prisma CLI / migrations only (`prisma7.config.ts`) |
+| `NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY` | Clerk Dashboard → API keys | Browser + server (safe to expose) |
+| `CLERK_SECRET_KEY` | Clerk Dashboard → API keys | Server only |
+| `SARVAM_API_KEY` | Sarvam AI dashboard | Server only |
 
-To learn more about Next.js, take a look at the following resources:
+Keep the `sslmode=require` parameter Neon includes in its connection strings,
+and percent-encode special characters in passwords (e.g. `@` → `%40`).
 
-- [Next.js Documentation](https://nextjs.org/docs) - learn about Next.js features and API.
-- [Learn Next.js](https://nextjs.org/learn) - an interactive Next.js tutorial.
+Validation is **per-service and lazy** (`lib/env.ts`): values are read at
+call time by the code that needs them, never logged, and there is no global
+startup check — routes that don't use a service never require its credentials
+(e.g. the landing page works with no keys; task routes need Clerk + database;
+only the dev Sarvam smoke route needs `SARVAM_API_KEY`). Clerk's boolean
+configured-check lives in `lib/auth/clerk-config.ts` because `proxy.ts`
+(edge runtime) imports it.
 
-You can check out [the Next.js GitHub repository](https://github.com/vercel/next.js) - your feedback and contributions are welcome!
+## Neon setup
 
-## Deploy on Vercel
+1. Create a Neon project (or use an existing one) at <https://console.neon.tech>.
+2. In the project dashboard, open **Connect** and copy:
+   - the **pooled** string → `DATABASE_URL`
+   - the **direct** string → `DIRECT_URL`
+3. Put both in `.env.local` (local) and in Vercel → Project → Settings →
+   Environment Variables (production). `DIRECT_URL` is only needed where you
+   run migrations; do not run migrations as part of the Vercel build.
 
-The easiest way to deploy your Next.js app is to use the [Vercel Platform](https://vercel.com/new?utm_medium=default-template&filter=next.js&utm_source=create-next-app&utm_campaign=create-next-app-readme) from the creators of Next.js.
+## Prisma setup
 
-Check out our [Next.js deployment documentation](https://nextjs.org/docs/app/building-your-application/deploying) for more details.
+Versions are pinned to the Prisma 7 line (`prisma`, `@prisma/client`,
+`@prisma/adapter-pg` = 7.10.1) because Prisma 7 requires a driver adapter and
+its own config file conventions:
+
+- `prisma/schema.prisma` — `datasource db { provider = "postgresql" }`
+  (no URL in schema in v7) and the `prisma-client` generator outputting to
+  `generated/prisma/` (gitignored; regenerated by the `postinstall` script).
+- `prisma7.config.ts` — CLI config. Loads `.env.local` then `.env`, and points
+  the CLI datasource at `DIRECT_URL` (falling back to `DATABASE_URL`).
+- `lib/db/client.ts` — lazy, `server-only`, global-cached `PrismaClient`
+  built on `PrismaPg` + `pg` Pool using `DATABASE_URL`. Importing it never
+  requires credentials, so builds/generate/tests work before Neon is wired up.
+- `lib/env.ts` — per-service server env access (`503 db_not_configured` when
+  `DATABASE_URL` is missing; `getSarvamApiKey()` returns `null` when unset so
+  Sarvam callers raise their own typed config error).
+
+### Commands (run from `web/`)
+
+```bash
+npm install              # postinstall runs `prisma generate`
+npm run db:validate      # validate schema + config (no DB needed)
+npm run db:generate      # regenerate client into generated/prisma
+npm run db:migrate:deploy  # apply committed migrations via DIRECT_URL
+npm run db:migrate:dev   # create + apply a new migration during development
+```
+
+The initial migration (`prisma/migrations/20261224120000_init_tasks`) has
+been **applied** to the Neon development database and verified (`migrate
+status`: up to date; schema/enums/indexes inspected; CRUD + cross-org
+isolation exercised). For a fresh database, apply it with:
+
+```bash
+npx prisma migrate deploy
+```
+
+### Migration workflow (read before changing the schema)
+
+- **Never edit an already-applied migration.** To change the schema: edit
+  `prisma/schema.prisma`, run `npm run db:migrate:dev` to generate a *new*
+  migration, review its SQL, then commit schema + migration together.
+- Apply to production with `db:migrate:deploy` (uses `DIRECT_URL`) — never
+  `db push` with destructive flags, never reset a database with data.
+- Consistency check without touching the DB:
+  `npx prisma migrate diff --from-empty --to-schema prisma/schema.prisma --script`
+  should reproduce the initial migration SQL.
+- **`@updatedAt` is maintained by Prisma Client**, with no database default:
+  updates through the ORM refresh it automatically, but any direct-SQL
+  `UPDATE` must supply `updatedAt` explicitly (e.g. `now()`). `createdAt`
+  has a database default (`CURRENT_TIMESTAMP`).
+
+## Local development
+
+```bash
+cp .env.example .env.local   # then fill in all values
+npm install
+npx prisma migrate deploy    # first time only (needs DIRECT_URL)
+npm run dev                  # http://localhost:3000
+```
+
+Production build/start (local): `npm run build && npm run start`
+(add `-- -p <port>` to either script for a different port).
+
+### npm commands
+
+| Command | Purpose |
+|---|---|
+| `npm run dev` / `npm run build` / `npm run start` | Next.js dev / production build / production server |
+| `npm run lint` | ESLint (Next core-web-vitals + TypeScript) |
+| `npx tsc --noEmit` | TypeScript check (strict) |
+| `npm test` | Vitest unit tests (mocked Prisma/Clerk, no credentials needed) |
+| `npm run db:validate` / `db:generate` | Prisma schema validation / client generation |
+| `npm run db:migrate:dev` / `db:migrate:deploy` | Create+apply vs apply-only migrations (via `DIRECT_URL`) |
+| `npm run sarvam:test` | Manual live Sarvam chat smoke test (uses real API key/quota) |
+
+## Clerk Organizations configuration
+
+Authentication and tenancy are handled entirely by Clerk (no custom auth):
+
+1. In the Clerk Dashboard, enable **Organizations**.
+2. Copy the publishable/secret keys into `.env.local`.
+3. Users sign in/up at `/sign-in` / `/sign-up`, then must create or select an
+   organization (`hidePersonal` is set — personal accounts are not used as
+   workspaces). The dashboard shows Clerk's organization picker until an
+   organization is active.
+4. The server derives `userId`/`organizationId` from the verified Clerk
+   session on every request (`lib/auth/org-context.ts`); clients never supply
+   `organizationId`. All members of an organization share its tasks (MVP —
+   role-based permissions are a later task).
+5. For isolation testing, create two test users in two different organizations
+   and confirm task IDs from one org return `404` in the other.
+
+## Task API
+
+| Method | Endpoint | Notes |
+|---|---|---|
+| GET | `/api/tasks?status=&limit=&offset=` | Bounded: default `limit=100`, max `200` |
+| POST | `/api/tasks` | `{title, description?, status?, priority?, dueDate?}` |
+| GET | `/api/tasks/[id]` | `404` for missing/other-org IDs |
+| PATCH | `/api/tasks/[id]` | Partial update |
+| DELETE | `/api/tasks/[id]` | Hard delete |
+
+Success: `{ data: ... }`. Error: `{ error: { code, message } }`.
+Bodies over 32 KB → `413 payload_too_large`. Clients cannot set
+`source`/`sourceTranscript` (server-assigned voice provenance) → `400`.
+
+## Deployment (Vercel)
+
+Set all variables from the table above in Vercel (Production + Preview as
+needed). `NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY` must be present at **build** time;
+`DATABASE_URL`/`DIRECT_URL` are read at runtime/CLI time. Apply migrations
+with `npx prisma migrate deploy` from an environment that has `DIRECT_URL`
+(local machine or CI) — not in the build command. `npm install` on Vercel runs
+`prisma generate` via `postinstall`, producing the client under `generated/`.
+
+## Troubleshooting
+
+- **`503 db_not_configured`** — `DATABASE_URL` missing/blank. Set it in
+  `.env.local` (local) or Vercel env vars, then restart/redeploy.
+- **`P1013` invalid connection string** — URL malformed or password not
+  percent-encoded; keep Neon's `sslmode=require`.
+- **`P1001` can't reach database** — wrong host/port, or pooled/direct strings
+  swapped. CLI/migrations must use the **direct** host; the app must use the
+  **pooled** host. Neon computes may also take a few seconds to wake from idle.
+- **`datasource.url is empty` on migrate** — neither `DIRECT_URL` nor
+  `DATABASE_URL` is loaded; ensure values are in `web/.env.local` (the Prisma
+  config loads it) or exported in your shell.
+- **Prisma client types missing after clone** — run `npm run db:generate`
+  (or reinstall; `postinstall` does this). Do not edit `generated/` by hand.
+- **Clerk stuck on “Authentication is not configured”** — both Clerk keys must
+  be set; restart the dev server after adding them.
+
+## Tests
+
+```bash
+npm run lint && npx tsc --noEmit && npm test && npm run build
+npx prisma validate && npx prisma generate
+```
+
+Unit tests mock Prisma/Clerk, so they need no credentials; they cover body
+parsing (streamed/oversized/malformed), env validation, task validation,
+org-isolated service logic, and route auth/status behaviour. Database-backed
+verification against the configured Neon database (migration applied, schema
+inspected, Prisma CRUD + cross-org isolation, and API-level E2E with a real
+Clerk session) was performed during the Neon migration; re-run the manual
+checklist after schema/migration changes: create/list/update/delete,
+cross-org `404`, unauthenticated `401`, no-org `403`, spoofed
+`organizationId` ignored, spoofed `source` → `400`, oversized body → `413`.
